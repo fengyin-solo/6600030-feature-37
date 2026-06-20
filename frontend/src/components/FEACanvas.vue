@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, watch, nextTick } from 'vue';
+import { ref, onMounted, onBeforeUnmount, watch, nextTick } from 'vue';
 import { useFEAStore } from '../store/fea';
 
 const store = useFEAStore();
@@ -10,6 +10,8 @@ let offsetY = 50;
 let scale = 1;
 let isDragging = false;
 let lastMouse = { x: 0, y: 0 };
+let animFrameId: number | null = null;
+let pulseTime = 0;
 
 function worldToScreen(x: number, y: number): [number, number] {
   return [x * scale + offsetX, y * scale + offsetY];
@@ -39,7 +41,6 @@ function draw() {
     return;
   }
 
-  // Auto-scale to fit
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
   for (const n of nodes) {
     minX = Math.min(minX, n.x);
@@ -52,7 +53,6 @@ function draw() {
   const margin = 60;
   const fitScale = Math.min((W - margin * 2) / worldW, (H - margin * 2) / worldH);
 
-  // Use auto scale only if no manual zoom
   const drawScale = fitScale * scale;
   const drawOffsetX = margin - minX * drawScale + (W - margin * 2 - worldW * drawScale) / 2;
   const drawOffsetY = margin - minY * drawScale + (H - margin * 2 - worldH * drawScale) / 2;
@@ -61,7 +61,18 @@ function draw() {
     return [x * drawScale + drawOffsetX, y * drawScale + drawOffsetY];
   }
 
-  // Draw elements with heatmap colors
+  const hasSelection = store.selectedElement !== null;
+  const pulse = 0.5 + 0.5 * Math.sin(pulseTime * 4);
+
+  const selectedNodeIds = new Set<number>();
+  if (hasSelection) {
+    const sel = elements.find(e => e.id === store.selectedElement);
+    if (sel) {
+      selectedNodeIds.add(sel.nodeIds[0]);
+      selectedNodeIds.add(sel.nodeIds[1]);
+    }
+  }
+
   for (const el of elements) {
     const n1 = nodes.find((n) => n.id === el.nodeIds[0]);
     const n2 = nodes.find((n) => n.id === el.nodeIds[1]);
@@ -72,26 +83,96 @@ function draw() {
     const color = store.elementColors.get(el.id) || '#6b7280';
     const isSelected = store.selectedElement === el.id;
 
+    if (!isSelected && hasSelection) {
+      ctx.globalAlpha = 0.35;
+    } else {
+      ctx.globalAlpha = 1;
+    }
+
     ctx.beginPath();
     ctx.moveTo(x1, y1);
     ctx.lineTo(x2, y2);
     ctx.strokeStyle = color;
-    ctx.lineWidth = isSelected ? 4 : 2.5;
+    ctx.lineWidth = isSelected ? 7 : 2.5;
     ctx.stroke();
 
     if (isSelected) {
-      ctx.strokeStyle = '#ffffff';
-      ctx.lineWidth = 1;
-      ctx.setLineDash([4, 3]);
+      ctx.save();
+      ctx.shadowColor = '#ffffff';
+      ctx.shadowBlur = 12 + pulse * 10;
+      ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+      ctx.lineWidth = 2;
       ctx.beginPath();
       ctx.moveTo(x1, y1);
       ctx.lineTo(x2, y2);
       ctx.stroke();
+      ctx.restore();
+
+      ctx.save();
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 20 + pulse * 15;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 3;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+      ctx.restore();
       ctx.setLineDash([]);
+
+      const mx = (x1 + x2) / 2;
+      const my = (y1 + y2) / 2;
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const len = Math.sqrt(dx * dx + dy * dy) || 1;
+      const nx = -dy / len;
+      const ny = dx / len;
+      const labelX = mx + nx * 18;
+      const labelY = my + ny * 18;
+
+      const labelText = `#${el.id}`;
+      ctx.font = 'bold 12px monospace';
+      const metrics = ctx.measureText(labelText);
+      const labelW = metrics.width + 12;
+      const labelH = 20;
+
+      ctx.save();
+      ctx.shadowColor = 'rgba(168,85,247,0.6)';
+      ctx.shadowBlur = 8;
+      ctx.fillStyle = 'rgba(168,85,247,0.95)';
+      ctx.beginPath();
+      const rx = labelX - labelW / 2;
+      const ry = labelY - labelH / 2;
+      const r = 6;
+      ctx.moveTo(rx + r, ry);
+      ctx.lineTo(rx + labelW - r, ry);
+      ctx.quadraticCurveTo(rx + labelW, ry, rx + labelW, ry + r);
+      ctx.lineTo(rx + labelW, ry + labelH - r);
+      ctx.quadraticCurveTo(rx + labelW, ry + labelH, rx + labelW - r, ry + labelH);
+      ctx.lineTo(rx + r, ry + labelH);
+      ctx.quadraticCurveTo(rx, ry + labelH, rx, ry + labelH - r);
+      ctx.lineTo(rx, ry + r);
+      ctx.quadraticCurveTo(rx, ry, rx + r, ry);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+
+      ctx.strokeStyle = 'rgba(255,255,255,0.5)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.strokeRect(rx, ry, labelW, labelH);
+
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 11px monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(labelText, labelX, labelY);
+      ctx.textBaseline = 'alphabetic';
     }
+    ctx.globalAlpha = 1;
   }
 
-  // Draw deformed mesh
   if (store.showDeformed && store.result) {
     ctx.setLineDash([5, 3]);
     for (const el of elements) {
@@ -103,54 +184,112 @@ function draw() {
       const [x1, y1] = toScreen(n1.x + n1.displacementX * s, n1.y + n1.displacementY * s);
       const [x2, y2] = toScreen(n2.x + n2.displacementX * s, n2.y + n2.displacementY * s);
 
+      const isSelected = store.selectedElement === el.id;
+      if (!isSelected && hasSelection) ctx.globalAlpha = 0.25;
+
       ctx.beginPath();
       ctx.moveTo(x1, y1);
       ctx.lineTo(x2, y2);
-      ctx.strokeStyle = 'rgba(251,191,36,0.5)';
-      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = isSelected ? 'rgba(251,191,36,0.9)' : 'rgba(251,191,36,0.5)';
+      ctx.lineWidth = isSelected ? 2.5 : 1.5;
       ctx.stroke();
+      ctx.globalAlpha = 1;
     }
     ctx.setLineDash([]);
   }
 
-  // Draw nodes
   for (const node of nodes) {
     const [x, y] = toScreen(node.x, node.y);
+    const isNodeSelected = selectedNodeIds.has(node.id);
 
     if (node.fixed) {
-      // Draw triangle for fixed nodes
-      ctx.beginPath();
-      ctx.moveTo(x, y - 8);
-      ctx.lineTo(x - 6, y + 4);
-      ctx.lineTo(x + 6, y + 4);
-      ctx.closePath();
-      ctx.fillStyle = '#f97316';
-      ctx.fill();
-      ctx.strokeStyle = '#ea580c';
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
+      const triSize = isNodeSelected ? 11 : 8;
+      const hatchOffset = isNodeSelected ? 3 : 0;
 
-      // Hatching below
+      ctx.beginPath();
+      ctx.moveTo(x, y - triSize);
+      ctx.lineTo(x - triSize * 0.75, y + triSize * 0.5);
+      ctx.lineTo(x + triSize * 0.75, y + triSize * 0.5);
+      ctx.closePath();
+
+      if (isNodeSelected) {
+        ctx.save();
+        ctx.shadowColor = '#f97316';
+        ctx.shadowBlur = 15 + pulse * 10;
+        ctx.fillStyle = '#f97316';
+        ctx.fill();
+        ctx.restore();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      } else {
+        if (hasSelection) ctx.globalAlpha = 0.5;
+        ctx.fillStyle = '#f97316';
+        ctx.fill();
+        ctx.strokeStyle = '#ea580c';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
+
       ctx.strokeStyle = '#f97316';
       ctx.lineWidth = 1;
-      for (let i = -8; i <= 8; i += 4) {
+      if (hasSelection && !isNodeSelected) ctx.globalAlpha = 0.5;
+      for (let i = -triSize; i <= triSize; i += 4) {
         ctx.beginPath();
-        ctx.moveTo(x + i, y + 5);
-        ctx.lineTo(x + i - 3, y + 10);
+        ctx.moveTo(x + i, y + triSize * 0.5 + 1 + hatchOffset);
+        ctx.lineTo(x + i - 3, y + triSize * 0.5 + 8 + hatchOffset);
         ctx.stroke();
       }
+      ctx.globalAlpha = 1;
     } else {
-      ctx.beginPath();
-      ctx.arc(x, y, 4, 0, Math.PI * 2);
-      ctx.fillStyle = '#e2e8f0';
-      ctx.fill();
-      ctx.strokeStyle = '#64748b';
-      ctx.lineWidth = 1;
-      ctx.stroke();
+      const nodeR = isNodeSelected ? 7 : 4;
+
+      if (isNodeSelected) {
+        ctx.save();
+        ctx.shadowColor = '#22d3ee';
+        ctx.shadowBlur = 18 + pulse * 12;
+        ctx.beginPath();
+        ctx.arc(x, y, nodeR + 2, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(34,211,238,0.3)';
+        ctx.fill();
+        ctx.restore();
+
+        ctx.beginPath();
+        ctx.arc(x, y, nodeR, 0, Math.PI * 2);
+        ctx.fillStyle = '#22d3ee';
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        ctx.font = 'bold 10px monospace';
+        const idText = `N${node.id}`;
+        const idW = ctx.measureText(idText).width;
+        ctx.fillStyle = 'rgba(15,23,42,0.9)';
+        ctx.fillRect(x - idW / 2 - 3, y - nodeR - 18, idW + 6, 14);
+        ctx.strokeStyle = '#22d3ee';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x - idW / 2 - 3, y - nodeR - 18, idW + 6, 14);
+        ctx.fillStyle = '#22d3ee';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(idText, x, y - nodeR - 11);
+        ctx.textBaseline = 'alphabetic';
+      } else {
+        if (hasSelection) ctx.globalAlpha = 0.5;
+        ctx.beginPath();
+        ctx.arc(x, y, nodeR, 0, Math.PI * 2);
+        ctx.fillStyle = '#e2e8f0';
+        ctx.fill();
+        ctx.strokeStyle = '#64748b';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
     }
   }
 
-  // Draw load arrows
   for (const load of loads) {
     const node = nodes.find((n) => n.id === load.nodeId);
     if (!node) continue;
@@ -159,38 +298,47 @@ function draw() {
     const mag = Math.sqrt(load.fx ** 2 + load.fy ** 2);
     if (mag === 0) continue;
 
-    const arrowLen = 30;
+    const isLoadSelected = selectedNodeIds.has(load.nodeId);
+
+    const arrowLen = isLoadSelected ? 38 : 30;
     const dx = (load.fx / mag) * arrowLen;
     const dy = (load.fy / mag) * arrowLen;
 
-    // Arrow line
+    if (!isLoadSelected && hasSelection) ctx.globalAlpha = 0.4;
+
     ctx.beginPath();
     ctx.moveTo(x - dx, y - dy);
     ctx.lineTo(x, y);
-    ctx.strokeStyle = '#ef4444';
-    ctx.lineWidth = 2.5;
-    ctx.stroke();
+    ctx.strokeStyle = isLoadSelected ? '#ef4444' : '#ef4444';
+    ctx.lineWidth = isLoadSelected ? 3.5 : 2.5;
+    if (isLoadSelected) {
+      ctx.save();
+      ctx.shadowColor = '#ef4444';
+      ctx.shadowBlur = 10;
+      ctx.stroke();
+      ctx.restore();
+    } else {
+      ctx.stroke();
+    }
 
-    // Arrow head
-    const headLen = 8;
+    const headLen = isLoadSelected ? 10 : 8;
     const angle = Math.atan2(dy, dx);
     ctx.beginPath();
     ctx.moveTo(x, y);
     ctx.lineTo(x - headLen * Math.cos(angle - 0.4), y - headLen * Math.sin(angle - 0.4));
     ctx.moveTo(x, y);
     ctx.lineTo(x - headLen * Math.cos(angle + 0.4), y - headLen * Math.sin(angle + 0.4));
-    ctx.strokeStyle = '#ef4444';
-    ctx.lineWidth = 2;
+    ctx.strokeStyle = isLoadSelected ? '#ef4444' : '#ef4444';
+    ctx.lineWidth = isLoadSelected ? 2.5 : 2;
     ctx.stroke();
 
-    // Label
-    ctx.fillStyle = '#fca5a5';
-    ctx.font = '10px sans-serif';
+    ctx.fillStyle = isLoadSelected ? '#fca5a5' : '#fca5a5';
+    ctx.font = isLoadSelected ? 'bold 11px sans-serif' : '10px sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText(`${(mag / 1000).toFixed(1)}kN`, x - dx / 2, y - dy / 2 - 6);
+    ctx.fillText(`${(mag / 1000).toFixed(1)}kN`, x - dx / 2, y - dy / 2 - 8);
+    ctx.globalAlpha = 1;
   }
 
-  // Draw color legend bar
   const legendX = W - 40;
   const legendY = 30;
   const legendH = H - 60;
@@ -209,7 +357,6 @@ function draw() {
   ctx.lineWidth = 1;
   ctx.strokeRect(legendX, legendY, legendW, legendH);
 
-  // Legend labels
   ctx.fillStyle = '#94a3b8';
   ctx.font = '10px sans-serif';
   ctx.textAlign = 'left';
@@ -236,7 +383,6 @@ function draw() {
   ctx.fillText(`${maxVal.toExponential(1)} ${unit}`, legendX - 4, legendY + 8);
   ctx.fillText('0', legendX - 4, legendY + legendH);
 
-  // Mode label
   ctx.save();
   ctx.translate(legendX + legendW + 10, legendY + legendH / 2);
   ctx.rotate(-Math.PI / 2);
@@ -245,6 +391,12 @@ function draw() {
   ctx.font = '11px sans-serif';
   ctx.fillText(store.heatmapMode.toUpperCase(), 0, 0);
   ctx.restore();
+}
+
+function animate() {
+  pulseTime += 0.025;
+  draw();
+  animFrameId = requestAnimationFrame(animate);
 }
 
 function handleMouseDown(e: MouseEvent) {
@@ -274,8 +426,10 @@ function handleWheel(e: WheelEvent) {
 
 function handleClick(e: MouseEvent) {
   const rect = canvas.value!.getBoundingClientRect();
-  const mx = e.clientX - rect.left;
-  const my = e.clientY - rect.top;
+  const cssX = e.clientX - rect.left;
+  const cssY = e.clientY - rect.top;
+  const mx = cssX * (canvas.value!.width / rect.width);
+  const my = cssY * (canvas.value!.height / rect.height);
 
   const { nodes, elements } = store.model;
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
@@ -295,7 +449,6 @@ function handleClick(e: MouseEvent) {
   const drawOffsetX = margin - minX * drawScale + (W - margin * 2 - worldW * drawScale) / 2;
   const drawOffsetY = margin - minY * drawScale + (H - margin * 2 - worldH * drawScale) / 2;
 
-  // Find nearest element
   let bestDist = 15;
   let bestId: number | null = null;
 
@@ -309,7 +462,6 @@ function handleClick(e: MouseEvent) {
     const x2 = n2.x * drawScale + drawOffsetX;
     const y2 = n2.y * drawScale + drawOffsetY;
 
-    // Point-to-segment distance
     const dx = x2 - x1;
     const dy = y2 - y1;
     const len2 = dx * dx + dy * dy;
@@ -331,7 +483,16 @@ function handleClick(e: MouseEvent) {
 }
 
 onMounted(() => {
-  nextTick(draw);
+  nextTick(() => {
+    draw();
+    animFrameId = requestAnimationFrame(animate);
+  });
+});
+
+onBeforeUnmount(() => {
+  if (animFrameId !== null) {
+    cancelAnimationFrame(animFrameId);
+  }
 });
 
 watch(
